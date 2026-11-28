@@ -39,8 +39,10 @@ permissions:
   pull-requests: read
   checks: read
 
+# The group name is unique to agent-policy: a repository's own workflow
+# with a group named like this one would cancel it (and be cancelled).
 concurrency:
-  group: agent-pr-guard-${{ github.event.pull_request.number }}
+  group: agent-policy-pr-guard-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:

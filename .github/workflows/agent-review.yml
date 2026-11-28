@@ -57,8 +57,10 @@ permissions: {}
 # One review per PR at a time; a newer event replaces the run in flight.
 # `report` does not run on a cancelled run, so a cancelled run never posts a
 # verdict.
+# The group name is unique to agent-policy: a repository's own workflow
+# with a group named like this one would cancel it (and be cancelled).
 concurrency:
-  group: agent-review-${{ github.event.pull_request.number }}
+  group: agent-policy-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
