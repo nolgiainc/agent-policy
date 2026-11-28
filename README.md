@@ -24,4 +24,4 @@ the founder secret checklist: the README of
 The rulesets run these files from `main` here, so a merge to `main` changes
 what every repository runs. The `agent-review` verdict parser lives in
 `scripts/agent-review-verdict.mjs` and is copied into the workflow: after
-editing it, run `node scripts/inline-verdict.mjs`, then `node --test test/`.
+editing it, run `node scripts/inline-verdict.mjs`, then `node --test "test/*.test.mjs"`.

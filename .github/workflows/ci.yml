@@ -21,4 +21,4 @@ jobs:
         with:
           node-version: 24.22.1
       - run: node scripts/inline-verdict.mjs --check
-      - run: node --test test/
+      - run: node --test "test/*.test.mjs"
