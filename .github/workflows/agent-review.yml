@@ -831,7 +831,9 @@ jobs:
           while :; do
             runs=$(gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100&filter=latest" --jq '.check_runs[]' \
               | jq -s --argjson suite "$own_suite" '
-                  [.[] | select(.check_suite.id != $suite)]
+                  # The jobs of this workflow (this run and earlier ones) are
+                  # left out: the review verdict is reported on its own.
+                  [.[] | select(.check_suite.id != $suite) | select(.name | startswith("agent-review") | not)]
                   # The newest run of each check name: a cancelled or failed
                   # run that was re-run since does not count. A run that has a
                   # conclusion is finished even if its status lags behind.
