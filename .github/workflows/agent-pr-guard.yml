@@ -1,0 +1,185 @@
+name: agent-pr-guard
+
+# Org-required workflow (org ruleset "agent-safeguards", see README.md). It
+# runs on every pull request to the default branch of every repository the
+# ruleset targets, from THIS file in nolgiainc/agent-policy, in the target
+# repository's context (its GITHUB_TOKEN, its variables).
+#
+# It fails an AGENT pull request that
+#   - touches a protected path: .github/, any CODEOWNERS, CLAUDE.md,
+#     AGENTS.md, .claude/, any migrations directory; in nolgiainc/infra also
+#     bootstrap/ (org IAM, applied by hand);
+#   - changes more than AGENT_MAX_CHANGED_LINES lines (org variable, default
+#     1000), lockfiles not counted; a lockfile-only change is always fine;
+#   - does not target the default branch, or comes from another repository;
+#   - in nolgiainc/infra, changes Terraform without a clean plan: envs/prod/**
+#     or modules/** needs the check `Plan (prod)` to succeed on the head
+#     commit, envs/stg/** or modules/** needs `Plan (stg)`. Prod applies stay
+#     a founder-dispatched workflow; agents never dispatch them.
+#
+# A PR is an agent PR when it carries the `agent` label, is authored by the
+# agent App's bot user, or holds a commit authored or committed by it.
+#
+# Every other PR passes at once ("not an agent PR"): a required workflow must
+# report on EVERY PR, so no `paths` filter and no job-level `if:`.
+#
+# `pull_request`, never `pull_request_target`: nothing here needs a write
+# token or secrets. A PR cannot change what runs here: required workflows run
+# from nolgiainc/agent-policy at the ref the ruleset names, never from the
+# PR, and the agent App has no `workflows` permission anywhere.
+#
+# Hosted runner, read-only token, no checkout: the PR is read through the API.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+concurrency:
+  group: agent-pr-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: agent-pr-guard
+    runs-on: ubuntu-latest
+    # Long enough for an infra plan to finish (the plan matrix takes ~10-20
+    # minutes); every other PR finishes in seconds.
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check agent PR paths, size, target and plans
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BOT_LOGIN: ${{ vars.AGENT_BOT_LOGIN || 'nolgia-agent[bot]' }}
+          MAX_CHANGED_LINES: ${{ vars.AGENT_MAX_CHANGED_LINES || '1000' }}
+          PLAN_WAIT_SECONDS: "2400"
+        run: |
+          set -euo pipefail
+          shopt -s nocasematch
+
+          # Live PR data, not the event payload: labels can change after the
+          # event that started this run.
+          pr_json=$(gh api "repos/${REPO}/pulls/${PR}")
+          author=$(jq -r '.user.login' <<<"$pr_json")
+          head=$(jq -r '.head.sha' <<<"$pr_json")
+          head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr_json")
+          base=$(jq -r '.base.ref' <<<"$pr_json")
+          has_label=$(jq -r '[.labels[].name] | index("agent") != null' <<<"$pr_json")
+          bot_commits=$(gh api --paginate "repos/${REPO}/pulls/${PR}/commits?per_page=100" \
+            | jq -r --arg bot "$BOT_LOGIN" '.[] | select(.author.login == $bot or .committer.login == $bot) | .sha')
+
+          why=""
+          [ "$has_label" = "true" ] && why="${why} label 'agent';"
+          [ "$author" = "$BOT_LOGIN" ] && why="${why} authored by ${BOT_LOGIN};"
+          [ -n "$bot_commits" ] && why="${why} has commits by ${BOT_LOGIN};"
+
+          if [ -z "$why" ]; then
+            echo "Not an agent PR (no 'agent' label, author ${author}, no commits by ${BOT_LOGIN}). Nothing to check." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "Agent PR:${why} checking it." | tee -a "$GITHUB_STEP_SUMMARY"
+
+          if ! [[ "$MAX_CHANGED_LINES" =~ ^[0-9]+$ ]]; then MAX_CHANGED_LINES=1000; fi
+
+          # Paths no agent PR may touch, in any repository.
+          protected='^\.github/|(^|/)CODEOWNERS$|(^|/)CLAUDE\.md$|(^|/)AGENTS\.md$|(^|/)\.claude/|(^|/)migrations?/'
+          if [ "$REPO" = "nolgiainc/infra" ]; then
+            protected="${protected}|^bootstrap/"
+          fi
+          # Lockfiles: fine to change, not counted against the size limit.
+          lockfile='(^|/)(pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?|go\.sum|uv\.lock|poetry\.lock|Pipfile\.lock|Cargo\.lock|Gemfile\.lock|composer\.lock|flake\.lock|\.terraform\.lock\.hcl)$'
+
+          files_json=$(gh api --paginate "repos/${REPO}/pulls/${PR}/files?per_page=100" | jq -s 'add // []')
+          nfiles=$(jq 'length' <<<"$files_json")
+          # Both sides of a rename count, so moving a protected file out is
+          # caught as well as moving one in.
+          mapfile -t paths < <(jq -r '.[] | .filename, (.previous_filename // empty)' <<<"$files_json" | sort -u)
+
+          failures=()
+          if [ "$base" != "$DEFAULT_BRANCH" ]; then
+            failures+=("targets ${base}, not the default branch ${DEFAULT_BRANCH}")
+          fi
+          if [ "$head_repo" != "$REPO" ]; then
+            failures+=("comes from ${head_repo:-a deleted repository}, not a branch of ${REPO}")
+          fi
+          # The files API lists at most 3000 files; more than that is far
+          # over any limit anyway.
+          if [ "$nfiles" -ge 3000 ]; then
+            failures+=("3000 or more changed files")
+          fi
+          for f in "${paths[@]}"; do
+            if [[ "$f" =~ $protected ]]; then
+              failures+=("protected path: ${f}")
+            fi
+          done
+          changed=$(jq --arg re "$lockfile" '[.[] | select(.filename | test($re; "i") | not) | .additions + .deletions] | add // 0' <<<"$files_json")
+          if [ "$changed" -gt "$MAX_CHANGED_LINES" ]; then
+            failures+=("${changed} changed lines (lockfiles excluded), over the ${MAX_CHANGED_LINES}-line limit")
+          fi
+
+          # infra: Terraform changes need a clean plan for each environment
+          # they can reach. Plans run from terraform-plan.yml in infra itself.
+          need_plans=()
+          if [ "$REPO" = "nolgiainc/infra" ]; then
+            prod=false; stg=false
+            for f in "${paths[@]}"; do
+              [[ "$f" =~ ^envs/prod/ || "$f" =~ ^modules/ ]] && prod=true
+              [[ "$f" =~ ^envs/stg/ || "$f" =~ ^modules/ ]] && stg=true
+            done
+            $prod && need_plans+=("Plan (prod)")
+            $stg && need_plans+=("Plan (stg)")
+          fi
+
+          echo "Files: ${nfiles}, changed lines without lockfiles: ${changed} (limit ${MAX_CHANGED_LINES})." | tee -a "$GITHUB_STEP_SUMMARY"
+
+          if [ "${#failures[@]}" -eq 0 ] && [ "${#need_plans[@]}" -gt 0 ]; then
+            echo "Terraform change: waiting for ${need_plans[*]} on ${head:0:12}." | tee -a "$GITHUB_STEP_SUMMARY"
+            deadline=$(( $(date +%s) + PLAN_WAIT_SECONDS ))
+            for name in "${need_plans[@]}"; do
+              while :; do
+                # The newest check run with this exact name on the head commit.
+                run=$(gh api "repos/${REPO}/commits/${head}/check-runs?per_page=100&filter=latest" \
+                  --jq "[.check_runs[] | select(.name == \"${name}\")] | sort_by(.started_at) | last // {}")
+                [ -n "$run" ] || run='{}'
+                status=$(jq -r '.status // "missing"' <<<"$run")
+                conclusion=$(jq -r '.conclusion // ""' <<<"$run")
+                if [ "$status" = "completed" ]; then
+                  if [ "$conclusion" = "success" ]; then
+                    echo "${name}: success." | tee -a "$GITHUB_STEP_SUMMARY"
+                  else
+                    failures+=("${name} ended ${conclusion} on ${head:0:12}; a Terraform change needs a clean plan")
+                  fi
+                  break
+                fi
+                if [ "$(date +%s)" -ge "$deadline" ]; then
+                  failures+=("${name} did not finish (${status}) within $((PLAN_WAIT_SECONDS / 60)) minutes on ${head:0:12}")
+                  break
+                fi
+                sleep 30
+              done
+            done
+          fi
+
+          if [ "${#failures[@]}" -gt 0 ]; then
+            {
+              echo ""
+              echo "This agent PR breaks the agent safeguards (nolgiainc/agent-policy README):"
+              for x in "${failures[@]}"; do echo "- ${x}"; done
+              echo ""
+              echo "It cannot merge. If the change is wanted, a person makes it in a normal PR (commits by ${BOT_LOGIN} keep any PR an agent PR)."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            for x in "${failures[@]}"; do echo "::error::${x}"; done
+            exit 1
+          fi
+          plans_note=""; [ "${#need_plans[@]}" -gt 0 ] && plans_note=", plans clean"
+          echo "OK: no protected paths, within the size limit${plans_note}." | tee -a "$GITHUB_STEP_SUMMARY"
