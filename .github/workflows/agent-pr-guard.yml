@@ -12,6 +12,8 @@ name: agent-pr-guard
 #   - changes more than AGENT_MAX_CHANGED_LINES lines (org variable, default
 #     1000), lockfiles not counted; a lockfile-only change is always fine;
 #   - does not target the default branch, or comes from another repository;
+#   - is in a control repository (nolgiainc/agents, nolgiainc/agent-policy):
+#     always, because those hold what every agent may do;
 #   - in nolgiainc/infra, changes Terraform without a clean plan: envs/prod/**
 #     or modules/** needs the check `Plan (prod)` to succeed on the head
 #     commit, envs/stg/** or modules/** needs `Plan (stg)`. Prod applies stay
@@ -108,6 +110,12 @@ jobs:
           mapfile -t paths < <(jq -r '.[] | .filename, (.previous_filename // empty)' <<<"$files_json" | sort -u)
 
           failures=()
+          # The control repositories run with the agent App's key: a change
+          # there is a change to what every agent may do. Founders only.
+          case "$REPO" in
+            nolgiainc/agents|nolgiainc/agent-policy)
+              failures+=("${REPO} is a control repository; agents never change it") ;;
+          esac
           if [ "$base" != "$DEFAULT_BRANCH" ]; then
             failures+=("targets ${base}, not the default branch ${DEFAULT_BRANCH}")
           fi
