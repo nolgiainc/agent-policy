@@ -1,8 +1,8 @@
 # agent-policy
 
-The two workflows every nolgiainc repository runs on its pull requests, as
-required workflows of the org rulesets `agent-safeguards` and
-`agent-safeguards-admin-bypass`:
+The two workflows every covered nolgiainc repository runs on its pull
+requests, as required workflows of the org rulesets `agent-safeguards` (no
+bypass) and `agent-safeguards-admin-bypass` (org admins may push directly):
 
 - `.github/workflows/agent-pr-guard.yml`: fails an agent PR that touches a
   protected path (`.github/`, CODEOWNERS, `CLAUDE.md`, `AGENTS.md`,
@@ -18,6 +18,25 @@ Every non-agent PR passes both at once.
 How it all fits together, what agents may touch, how to stop everything and
 the founder secret checklist: the README of
 [nolgiainc/agents](https://github.com/nolgiainc/agents).
+
+## Why this repository is public
+
+GitHub does not run a private repository's required workflows on public
+repositories: on 2026-11-27 a scratch PR in the public `cursor-plugin` got no
+run at all and sat BLOCKED until this repository was made public, after which
+the same PR ran both workflows and passed. Nothing here is secret (the
+workflows name the org secrets they read; the values live in the org
+settings). A public source still runs in private repositories.
+
+## Facts measured during the rollout
+
+- Only `opened`, `synchronize` and `reopened` start an org required workflow;
+  adding or removing a label does not. A PR opened before a repository joined
+  a ruleset needs a push or a close and reopen to get its runs.
+- Concurrency group names here start with `agent-policy-`: a repository
+  workflow with the same group name would cancel these runs.
+- `agent-review` comments carry `<!-- agent-policy-review -->`, distinct from
+  nolgia-admin's trial reviewer.
 
 ## Changing these files
 

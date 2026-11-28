@@ -30,7 +30,9 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 export const STATUS_CONTEXT = "agent-review";
-export const COMMENT_MARKER = "<!-- agent-review -->";
+// Distinct from nolgia-admin's trial reviewer ("<!-- agent-review -->"), so the
+// two never edit each other's comment while both run there.
+export const COMMENT_MARKER = "<!-- agent-policy-review -->";
 export const UNAVAILABLE = "reviewer unavailable";
 
 const VERDICTS = new Set(["approve", "request_changes"]);

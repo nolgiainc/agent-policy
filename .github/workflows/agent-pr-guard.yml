@@ -32,6 +32,9 @@ name: agent-pr-guard
 #
 # Hosted runner, read-only token, no checkout: the PR is read through the API.
 
+# As an org required workflow only opened, synchronize and reopened start it
+# (measured 2026-11-27: label events did not); the other types matter only
+# if a repository ever runs this file directly.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, edited]

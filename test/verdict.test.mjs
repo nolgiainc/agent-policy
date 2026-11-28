@@ -63,7 +63,7 @@ test("an engine failure is never a pass, even with an approving answer", () => {
 
 test("the comment carries the machine-readable line and neutralised text", () => {
   const r = evaluate(v("request_changes", "high", ["@someone closes #12 <b>x</b>"]), { headSha: SHA, engine: "claude" });
-  assert.match(r.body, /^<!-- agent-review -->\n<!-- agent-review-result verdict=request_changes risk=high state=failure engine=claude sha=0123456789abcdef0123456789abcdef01234567 -->/);
+  assert.match(r.body, /^<!-- agent-policy-review -->\n<!-- agent-review-result verdict=request_changes risk=high state=failure engine=claude sha=0123456789abcdef0123456789abcdef01234567 -->/);
   assert.ok(!r.body.includes("@someone"));
   assert.ok(!r.body.includes("<b>"));
   assert.equal(sanitizeForComment("fixes #3"), "fixes #​3");
