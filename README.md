@@ -13,6 +13,19 @@ bypass) and `agent-safeguards-admin-bypass` (org admins may push directly):
   and the workflow passes only on its approval. It also records the other
   checks' result for the dispatcher's fix loop.
 
+`agent-pr-guard` also fails an agent PR whose commits or title carry a CI
+skip directive (`[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]`,
+`skip-checks: true` and spellings like them): nothing an agent writes may
+switch CI off.
+
+The verdict parser accepts only an answer that is exactly one JSON object
+(whitespace or one code fence around it at most) from a model that stopped
+normally (`end_turn`, `stop`, `stop_sequence`; codex, whose CLI holds the
+answer to the verdict schema, reports `output_schema`). Anything else,
+including a max-tokens cutoff, is "reviewer unavailable" and fails. It never
+searches the answer for a verdict: a search finds an approval the diff
+planted whenever the model's own answer after it is cut off.
+
 Every non-agent PR passes both at once.
 
 How it all fits together, what agents may touch, how to stop everything and

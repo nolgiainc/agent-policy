@@ -12,6 +12,15 @@ name: agent-pr-guard
 #   - changes more than AGENT_MAX_CHANGED_LINES lines (org variable, default
 #     1000), lockfiles not counted; a lockfile-only change is always fine;
 #   - does not target the default branch, or comes from another repository;
+#   - carries a CI skip directive ([skip ci], [ci skip], [no ci],
+#     [skip actions], [actions skip], skip-checks: true, and spellings like
+#     them) in any of its commit messages or in its title. GitHub skips
+#     push and pull_request workflows when the head commit says so, and a
+#     squash merge turns the title into the commit on the default branch. A
+#     skipped required workflow stays pending (the PR stays blocked), but
+#     nothing an agent writes should be able to switch CI off, so the guard
+#     fails it outright; the dispatcher also refuses such commits before
+#     pushing and strips the directives from titles;
 #   - is in a control repository (nolgiainc/agents, nolgiainc/agent-policy):
 #     always, because those hold what every agent may do;
 #   - in nolgiainc/infra, changes Terraform without a clean plan: envs/prod/**
@@ -82,8 +91,8 @@ jobs:
           head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr_json")
           base=$(jq -r '.base.ref' <<<"$pr_json")
           has_label=$(jq -r '[.labels[].name] | index("agent") != null' <<<"$pr_json")
-          bot_commits=$(gh api --paginate "repos/${REPO}/pulls/${PR}/commits?per_page=100" \
-            | jq -r --arg bot "$BOT_LOGIN" '.[] | select(.author.login == $bot or .committer.login == $bot) | .sha')
+          commits_json=$(gh api --paginate "repos/${REPO}/pulls/${PR}/commits?per_page=100" | jq -s 'add // []')
+          bot_commits=$(jq -r --arg bot "$BOT_LOGIN" '.[] | select(.author.login == $bot or .committer.login == $bot) | .sha' <<<"$commits_json")
 
           why=""
           [ "$has_label" = "true" ] && why="${why} label 'agent';"
@@ -124,6 +133,14 @@ jobs:
           fi
           if [ "$head_repo" != "$REPO" ]; then
             failures+=("comes from ${head_repo:-a deleted repository}, not a branch of ${REPO}")
+          fi
+          # CI skip directives, case-insensitive, with any spacing, `-` or `_`.
+          skip_re='\[\s*(skip|no)[\s_-]*(ci|actions|checks|workflows?)\s*\]|\[\s*(ci|actions|checks)[\s_-]*skip\s*\]|skip[-_ ]?checks\s*:\s*true'
+          while IFS= read -r sha; do
+            [ -n "$sha" ] && failures+=("commit ${sha:0:12} carries a CI skip directive in its message")
+          done < <(jq -r --arg re "$skip_re" '.[] | select(.commit.message | test($re; "i")) | .sha' <<<"$commits_json")
+          if jq -e --arg re "$skip_re" '.title // "" | test($re; "i")' <<<"$pr_json" >/dev/null; then
+            failures+=("the PR title carries a CI skip directive")
           fi
           # The files API lists at most 3000 files; more than that is far
           # over any limit anyway.

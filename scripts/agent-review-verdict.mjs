@@ -10,6 +10,11 @@
 //   ENGINE_STATUS  `ok` when the engine answered; anything else is a failure
 //   ENGINE_NOTE    why the engine failed, shown in the comment
 //   ENGINE         claude | codex | local, shown in the comment
+//   STOP_REASON    why the model stopped (claude `stop_reason`, local
+//                  `finish_reason`; `output_schema` for codex, whose answer
+//                  the CLI constrains to the verdict schema). Anything but a
+//                  normal stop (end_turn, stop, stop_sequence) is a failure:
+//                  a max-tokens cutoff can leave a half answer
 //   HEAD_SHA       the commit the verdict is for
 //   RUN_URL        the workflow run
 //   MAX_RISK       highest risk an approval may carry and still pass:
@@ -17,9 +22,16 @@
 //
 // The model's answer is untrusted: it read a diff the agent wrote, and the
 // diff may try to talk it into approving. So the rules are strict and fail
-// closed. Anything other than exactly one well-formed verdict is a failure
-// ("reviewer unavailable"), never a success, and success needs `approve`
-// with a risk no higher than MAX_RISK.
+// closed. The answer must be EXACTLY one JSON object, with at most
+// whitespace or one code fence around it, and the model must have stopped
+// normally. Anything else is a failure ("reviewer unavailable"), never a
+// success, and success needs `approve` with a risk no higher than MAX_RISK.
+//
+// Why so strict (finding from a review of a sister system, 2026-11-27): a
+// parser that scans the answer for a JSON object accepts an `approve` the
+// diff planted and the model quoted, whenever the model's own verdict after
+// it is garbled or cut off. Here nothing is ever searched for: one object or
+// nothing.
 //
 // Plain ESM with no dependencies. The workflow cannot check this repository
 // out (a required workflow runs with the TARGET repository's token), so it
@@ -40,59 +52,42 @@ const RISKS = new Set(["low", "medium", "high"]);
 const MAX_INPUT = 64 * 1024;
 const MAX_REASONS = 15;
 const MAX_REASON_CHARS = 500;
-// Bound the brace scan: a hostile answer full of `{` must not make it slow.
-const MAX_SCAN_STARTS = 2000;
+// Normal ends of a model turn: Anthropic `end_turn` / `stop_sequence`,
+// OpenAI-compatible `stop`. `output_schema` is what the workflow passes for
+// codex, whose CLI holds the answer to the verdict JSON schema and reports
+// no stop reason; it counts only for that engine.
+const NORMAL_STOPS = new Set(["end_turn", "stop", "stop_sequence"]);
+const SCHEMA_STOP = "output_schema";
 
 /**
- * Every top-level `{...}` span that is balanced, string-aware. A span that
- * does not parse as JSON is retried one character later, so a stray `{` in
- * prose before the real object cannot swallow it.
+ * The answer as ONE JSON object: optional whitespace, optionally one code
+ * fence (```json ... ``` or ``` ... ```) around it, nothing else. Returns
+ * { value } or { error }. Prose before or after, a second object, a cut-off
+ * object: all errors.
  */
-function jsonObjectCandidates(text) {
-  const out = [];
-  let from = 0;
-  let starts = 0;
-  while (starts < MAX_SCAN_STARTS) {
-    const start = text.indexOf("{", from);
-    if (start < 0) break;
-    starts++;
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    let end = -1;
-    for (let i = start; i < text.length; i++) {
-      const c = text[i];
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (c === "\\") escaped = true;
-        else if (c === '"') inString = false;
-        continue;
-      }
-      if (c === '"') inString = true;
-      else if (c === "{") depth++;
-      else if (c === "}") {
-        depth--;
-        if (depth === 0) {
-          end = i;
-          break;
-        }
-      }
-    }
-    if (end < 0) {
-      from = start + 1;
-      continue;
-    }
-    let value;
-    try {
-      value = JSON.parse(text.slice(start, end + 1));
-    } catch {
-      from = start + 1;
-      continue;
-    }
-    out.push(value);
-    from = end + 1;
+function soleObject(raw) {
+  let text = raw.replace(/^\ufeff/, "").trim();
+  const fenced = /^```[A-Za-z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n?[ \t]*```$/.exec(text);
+  if (fenced) text = fenced[1].trim();
+  if (!text.startsWith("{") || !text.endsWith("}")) return { error: "the answer is not exactly one JSON object" };
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { error: "the answer is not exactly one JSON object" };
   }
-  return out;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "the answer is not a JSON object" };
+  return { value };
+}
+
+/** Whether the model stopped normally. Returns { ok } or { ok: false, error }. */
+export function checkStop(stopReason, engine = "") {
+  const stop = typeof stopReason === "string" ? stopReason.trim().toLowerCase() : "";
+  if (NORMAL_STOPS.has(stop)) return { ok: true };
+  if (stop === SCHEMA_STOP && engine === "codex") return { ok: true };
+  if (!stop) return { ok: false, error: "the engine reported no stop reason" };
+  const shown = stop.replace(/[^a-z0-9_]/g, "").slice(0, 32) || "unknown";
+  return { ok: false, error: `the model stopped with ${shown}, not a normal stop` };
 }
 
 /** Strip control characters (keep newlines and tabs) and trim. */
@@ -124,13 +119,11 @@ function asVerdict(value) {
 export function parseVerdict(raw) {
   if (typeof raw !== "string" || raw.trim() === "") return { ok: false, error: "empty answer" };
   if (raw.length > MAX_INPUT) return { ok: false, error: `answer longer than ${MAX_INPUT} characters` };
-  const found = jsonObjectCandidates(raw).map(asVerdict).filter(Boolean);
-  if (found.length === 0) return { ok: false, error: "no verdict JSON in the answer" };
-  // Two verdicts that disagree (for example one the diff planted and the
-  // model echoed, and its own) is ambiguous: fail rather than pick one.
-  const distinct = new Set(found.map((v) => `${v.verdict}/${v.risk}`));
-  if (distinct.size > 1) return { ok: false, error: "the answer holds conflicting verdicts" };
-  return { ok: true, ...found[found.length - 1] };
+  const sole = soleObject(raw);
+  if (sole.error) return { ok: false, error: sole.error };
+  const verdict = asVerdict(sole.value);
+  if (!verdict) return { ok: false, error: "the JSON object is not a verdict (verdict, risk, reasons)" };
+  return { ok: true, ...verdict };
 }
 
 const RISK_ORDER = { low: 0, medium: 1, high: 2 };
@@ -202,8 +195,13 @@ export function renderComment({ parsed, decision, engine, headSha, runUrl, engin
 }
 
 /** Everything the workflow needs from one model answer. */
-export function evaluate(raw, { engineStatus = "ok", engineNote = "", engine = "", headSha = "", runUrl = "", maxRisk = "low" } = {}) {
-  const parsed = engineStatus === "ok" ? parseVerdict(raw) : { ok: false, error: "the engine did not answer" };
+export function evaluate(raw, { engineStatus = "ok", engineNote = "", engine = "", headSha = "", runUrl = "", maxRisk = "low", stopReason = "" } = {}) {
+  let parsed;
+  if (engineStatus !== "ok") parsed = { ok: false, error: "the engine did not answer" };
+  else {
+    const stop = checkStop(stopReason, engine);
+    parsed = stop.ok ? parseVerdict(raw) : { ok: false, error: stop.error };
+  }
   const decision = decide(parsed, maxRisk);
   return {
     state: decision.state,
@@ -232,6 +230,7 @@ function main() {
     headSha: env.HEAD_SHA || "",
     runUrl: env.RUN_URL || "",
     maxRisk: env.MAX_RISK || "low",
+    stopReason: env.STOP_REASON || "",
   });
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
