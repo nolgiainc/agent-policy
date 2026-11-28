@@ -825,7 +825,13 @@ jobs:
           state=""
           while :; do
             runs=$(gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100&filter=latest" --jq '.check_runs[]' \
-              | jq -s --argjson suite "$own_suite" '[.[] | select(.check_suite.id != $suite) | {name, status, conclusion}]')
+              | jq -s --argjson suite "$own_suite" '
+                  [.[] | select(.check_suite.id != $suite)]
+                  # The newest run of each check name: a cancelled or failed
+                  # run that was re-run since does not count. A run that has a
+                  # conclusion is finished even if its status lags behind.
+                  | group_by(.name) | map(sort_by(.started_at // "") | last)
+                  | map({name, status: (if .conclusion != null then "completed" else .status end), conclusion})')
             statuses=$(gh api "repos/${REPO}/commits/${HEAD_SHA}/status" \
               --jq '[.statuses[] | select(.context != "agent-review") | {name: .context, state}]')
             pending=$(( $(jq '[.[] | select(.status != "completed")] | length' <<<"$runs") + $(jq '[.[] | select(.state == "pending")] | length' <<<"$statuses") ))
