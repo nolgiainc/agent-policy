@@ -48,6 +48,9 @@ name: agent-review
 # Organization variables (optional): AGENT_REVIEW_ENGINE (claude | codex |
 # local), AGENT_REVIEW_MODEL, AGENT_REVIEW_MAX_RISK (low | medium).
 
+# As an org required workflow only opened, synchronize and reopened start it
+# (measured 2026-11-27: label events did not); the other types matter only
+# if a repository ever runs this file directly.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, labeled, edited]
@@ -542,7 +545,9 @@ jobs:
           import { pathToFileURL } from "node:url";
 
           export const STATUS_CONTEXT = "agent-review";
-          export const COMMENT_MARKER = "<!-- agent-review -->";
+          // Distinct from nolgia-admin's trial reviewer ("<!-- agent-review -->"), so the
+          // two never edit each other's comment while both run there.
+          export const COMMENT_MARKER = "<!-- agent-policy-review -->";
           export const UNAVAILABLE = "reviewer unavailable";
 
           const VERDICTS = new Set(["approve", "request_changes"]);
@@ -758,7 +763,7 @@ jobs:
 
           if [ "$engine_status" = "too_large" ]; then
             jq -n --arg note "$note" '{state: "failure", description: "Diff too large for the reviewer (over 300 KB)",
-              body: ("<!-- agent-review -->\n\n**Agent review: not run.** The diff is larger than the reviewer reads (" + $note + "). Split the change.")}' > "$dir/result.json"
+              body: ("<!-- agent-policy-review -->\n\n**Agent review: not run.** The diff is larger than the reviewer reads (" + $note + "). Split the change.")}' > "$dir/result.json"
           else
             ENGINE_STATUS="${engine_status:-missing}" ENGINE_NOTE="$note" \
               node "$dir/verdict.mjs" "$dir/answer.txt" > "$dir/result.json"
@@ -772,7 +777,7 @@ jobs:
           # One comment per PR, edited in place.
           jq '{body: .body}' "$dir/result.json" > "$dir/comment.json"
           existing=$(gh api --paginate "repos/${REPO}/issues/${PR}/comments?per_page=100" \
-            | jq -rs 'add // [] | map(select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- agent-review -->")))) | last | .id // ""')
+            | jq -rs 'add // [] | map(select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- agent-policy-review -->")))) | last | .id // ""')
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/${REPO}/issues/comments/${existing}" --input "$dir/comment.json" >/dev/null
           else
